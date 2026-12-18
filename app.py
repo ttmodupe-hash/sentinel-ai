@@ -1,4 +1,4 @@
-import os, datetime, requests, json, re, sys, subprocess, tempfile, traceback, io, hashlib, sqlite3
+import os, datetime, requests, json, re, io, hashlib, sqlite3, secrets
 import streamlit as st
 
 try:
@@ -32,7 +32,6 @@ def init_db():
     c = conn.cursor()
     c.execute("CREATE TABLE IF NOT EXISTS conversations (id INTEGER PRIMARY KEY, timestamp TEXT, user_query TEXT, response TEXT, session_id TEXT)")
     c.execute("CREATE TABLE IF NOT EXISTS search_cache (query_hash TEXT PRIMARY KEY, query TEXT, results TEXT, timestamp TEXT)")
-    c.execute("CREATE TABLE IF NOT EXISTS alerts (id INTEGER PRIMARY KEY, timestamp TEXT, file_name TEXT, alert_type TEXT, severity TEXT, message TEXT, row_data TEXT)")
     conn.commit()
     conn.close()
 init_db()
@@ -48,21 +47,6 @@ def get_history(session_id, limit=5):
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute("SELECT user_query, response, timestamp FROM conversations WHERE session_id = ? ORDER BY id DESC LIMIT ?", (session_id, limit))
-    r = c.fetchall()
-    conn.close()
-    return r
-
-def save_alert(file_name, alert_type, severity, message, row_data):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("INSERT INTO alerts (timestamp, file_name, alert_type, severity, message, row_data) VALUES (?, ?, ?, ?, ?, ?)", (datetime.datetime.now().isoformat(), file_name, alert_type, severity, message, json.dumps(row_data)))
-    conn.commit()
-    conn.close()
-
-def get_alerts(limit=20):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT timestamp, file_name, alert_type, severity, message FROM alerts ORDER BY id DESC LIMIT ?", (limit,))
     r = c.fetchall()
     conn.close()
     return r
@@ -86,10 +70,7 @@ def parse_file(uploaded_file):
     bytes_data = uploaded_file.getvalue()
     if ext == "csv" and PANDAS:
         df = pd.read_csv(io.BytesIO(bytes_data))
-        return {"type": "csv", "df": df, "text": f"CSV: {df.shape[0]} rows x {df.shape[1]} cols
-Columns: {list(df.columns)}
-
-{df.head(10).to_string()}"}
+        return {"type": "csv", "df": df, "text": f"CSV: {df.shape[0]} rows x {df.shape[1]} cols\nColumns: {list(df.columns)}\n\n{df.head(10).to_string()}"}
     elif ext in ["xlsx", "xls"] and PANDAS:
         xls = pd.ExcelFile(io.BytesIO(bytes_data))
         sheets = {}
@@ -97,12 +78,8 @@ Columns: {list(df.columns)}
         for sheet in xls.sheet_names:
             df = pd.read_excel(io.BytesIO(bytes_data), sheet_name=sheet)
             sheets[sheet] = df
-            out.append(f"
-Sheet '{sheet}': {df.shape[0]} rows x {df.shape[1]} cols
-Columns: {list(df.columns)}
-{df.head(5).to_string()}")
-        return {"type": "excel", "sheets": sheets, "text": "
-".join(out)}
+            out.append(f"\nSheet '{sheet}': {df.shape[0]} rows x {df.shape[1]} cols\nColumns: {list(df.columns)}\n{df.head(5).to_string()}")
+        return {"type": "excel", "sheets": sheets, "text": "\n".join(out)}
     elif ext in ["txt", "pdf"]:
         return {"type": "text", "text": bytes_data.decode("utf-8", errors="ignore")[:5000]}
     elif ext in ["png", "jpg", "jpeg"] and PIL:
@@ -112,7 +89,7 @@ Columns: {list(df.columns)}
         return {"type": "binary", "text": f"File: {name} ({len(bytes_data)} bytes)"}
 
 # ─── ALERT SYSTEM ───
-def run_alerts(file_name, parsed_data):
+def run_alerts(parsed_data):
     alerts = []
 
     if parsed_data["type"] == "csv" and PANDAS:
@@ -134,7 +111,7 @@ def run_alerts(file_name, parsed_data):
 
         # Rule 3: Status mismatch
         if "Status" in df.columns and "Return_Date" in df.columns:
-            damaged = df[(df["Status"].str.lower() == "damaged") & (df["Return_Date"].isna() | (df["Return_Date"] == ""))]
+            damaged = df[(df["Status"].astype("string").str.lower() == "damaged") & (df["Return_Date"].isna() | (df["Return_Date"] == ""))]
             for idx, row in damaged.iterrows():
                 alerts.append({"type": "STATUS_MISMATCH", "severity": "MEDIUM", "message": f"Row {idx}: Status=Damaged but no Return_Date", "row": row.to_dict()})
 
@@ -155,10 +132,6 @@ def run_alerts(file_name, parsed_data):
             orphans = damaged_ids - main_ids
             for oid in orphans:
                 alerts.append({"type": "ORPHAN_RECORD", "severity": "HIGH", "message": f"Device_ID {oid} in Damaged_Lost but not in Main_Data", "row": {}})
-
-    # Save to DB
-    for alert in alerts:
-        save_alert(file_name, alert["type"], alert["severity"], alert["message"], alert["row"])
 
     return alerts
 
@@ -215,19 +188,6 @@ def deep_search(query, api_key, max_results=10):
     conn.close()
     return output
 
-def execute_python(code, timeout=15):
-    try:
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, dir=os.getcwd()) as f:
-            f.write(code)
-            temp = f.name
-        result = subprocess.run([sys.executable, temp], capture_output=True, text=True, timeout=timeout)
-        os.unlink(temp)
-        return {"status": "success" if result.returncode == 0 else "error", "output": result.stdout.strip(), "errors": result.stderr.strip() if result.returncode != 0 else None}
-    except subprocess.TimeoutExpired:
-        return {"status": "timeout", "output": "", "errors": f"Timeout {timeout}s"}
-    except Exception as e:
-        return {"status": "error", "output": "", "errors": str(e)}
-
 from crewai import Agent, Task, Crew, Process
 from crewai.tools import tool
 
@@ -239,64 +199,47 @@ def search_tool(q: str) -> str:
     if r["results"]:
         out = [f"Search (cached: {r['from_cache']})"]
         for item in r["results"][:5]:
-            out.append(f"- [{item['score']}pts] {item['title']}: {item['link']}
-  {item['snippet'][:150]}")
-        return "
-".join(out)
+            out.append(f"- [{item['score']}pts] {item['title']}: {item['link']}\n  {item['snippet'][:150]}")
+        return "\n".join(out)
     return "No results."
 
-@tool("run_code")
-def run_code_tool(code: str) -> str:
-    "Execute Python code safely and return output."
-    r = execute_python(code)
-    if r["status"] == "success":
-        return f"OUTPUT:
-{r['output']}"
-    return f"ERROR:
-{r['errors']}"
-
-def sentinel(directive, file_context="", session_id="default"):
+def sentinel(directive, file_context="", *, session_id):
     intent = detect_intent(directive)
-    full = directive + (f"
+    full = directive + (f"\n\n[FILES]\n{file_context[:3000]}" if file_context else "")
 
-[FILES]
-{file_context[:3000]}" if file_context else "")
-
-    planner = Agent(role="Planner", goal="Plan approach", backstory="Detect intent and plan. Intent: " + intent, verbose=True, allow_delegation=False)
-    plan_task = Task(description=f"Plan for: {full}
+    planner = Agent(role="Planner", goal="Plan approach", backstory="Detect intent and plan. Intent: " + intent, verbose=False, allow_delegation=False)
+    plan_task = Task(description=f"""Plan for: {full}
 
 Intent: {intent}
-Create numbered plan.", agent=planner, expected_output="Plan")
+Create numbered plan.""", agent=planner, expected_output="Plan")
     crew = Crew(agents=[planner], tasks=[plan_task], process=Process.sequential, verbose=False)
     plan = crew.kickoff().raw
 
-    tools = {"code": [search_tool, run_code_tool], "data": [search_tool, run_code_tool], "search": [search_tool], "file": [search_tool], "chat": [search_tool]}
-    selected = tools.get(intent, [search_tool])
-
-    researcher = Agent(role="Researcher", goal="Find facts", backstory="Use tools. Cite sources. Reference file data.", tools=selected, verbose=True, allow_delegation=False)
-    research_task = Task(description=f"Execute: {plan}
+    # Generated code may be reviewed as text, never executed on the web server.
+    researcher = Agent(role="Researcher", goal="Find facts", backstory="Cite sources. Reference file data. Code is for review only and cannot run here.", tools=[] if file_context else [search_tool], verbose=False, allow_delegation=False)
+    research_task = Task(description=f"""Execute: {plan}
 
 For: {full}
 
-Use tools. Cite sources.", agent=researcher, expected_output="Research")
+{"Use only the provided files. State any gaps." if file_context else "Use search as needed. Cite sources."}""", agent=researcher, expected_output="Research")
     crew = Crew(agents=[researcher], tasks=[research_task], process=Process.sequential, verbose=False)
     findings = crew.kickoff().raw
 
-    critic = Agent(role="Critic", goal="Critique findings", backstory="Check gaps, weak sources, errors. Suggest improvements.", verbose=True, allow_delegation=False)
-    critique_task = Task(description=f"Critique findings for: {directive}
+    critic = Agent(role="Critic", goal="Critique findings", backstory="Check gaps, weak sources, errors. Suggest improvements.", verbose=False, allow_delegation=False)
+    critique_task = Task(description=f"""Critique findings for: {directive}
 
 Findings: {findings[:2000]}
 
-Check: gaps, sources, errors, missing info.", agent=critic, expected_output="Critique")
+Check: gaps, sources, errors, missing info.""", agent=critic, expected_output="Critique")
     crew = Crew(agents=[critic], tasks=[critique_task], process=Process.sequential, verbose=False)
     critique = crew.kickoff().raw
 
-    synthesizer = Agent(role="Writer", goal="Synthesize final answer", backstory="Write clear, factual answer. Use markdown. Note gaps. Incorporate critique.", verbose=True, allow_delegation=False)
-    synth_task = Task(description=f"Question: {full}
+    synthesizer = Agent(role="Writer", goal="Synthesize final answer", backstory="Write clear, factual answer. Use markdown. Note gaps. Incorporate critique.", verbose=False, allow_delegation=False)
+    synth_task = Task(description=f"""Question: {full}
 Research: {findings}
 Critique: {critique}
 
-Write final answer with markdown. Cite sources. End with Sources: list.", agent=synthesizer, expected_output="Final answer")
+Write final answer with markdown. Cite sources. End with Sources: list.""", agent=synthesizer, expected_output="Final answer")
     crew = Crew(agents=[synthesizer], tasks=[synth_task], process=Process.sequential, verbose=False)
     answer = crew.kickoff().raw
 
@@ -305,15 +248,10 @@ Write final answer with markdown. Cite sources. End with Sources: list.", agent=
 
 st.set_page_config(page_title="Sentinel v8", page_icon="🛡️", layout="wide")
 st.title("🛡️ Sentinel v8")
-st.caption("Alerts · Image Analysis · Reasoning · Self-Reflection · Deep Search")
+st.caption("File alerts · Image previews · Reasoning · Web search")
 
 if "session_id" not in st.session_state:
-    st.session_state.session_id = f"sess_{datetime.datetime.now().strftime('%Y%m%d%H%M%S')}"
-if "files" not in st.session_state:
-    st.session_state.files = {}
-if "alerts" not in st.session_state:
-    st.session_state.alerts = []
-
+    st.session_state.session_id = secrets.token_urlsafe(24)
 sid = st.session_state.session_id
 
 with st.sidebar:
@@ -328,78 +266,64 @@ with st.sidebar:
     c = conn.cursor()
     c.execute("SELECT COUNT(*) FROM conversations WHERE session_id = ?", (sid,))
     st.metric("Conversations", c.fetchone()[0])
-    c.execute("SELECT COUNT(*) FROM search_cache")
-    st.metric("Cache", c.fetchone()[0])
-    c.execute("SELECT COUNT(*) FROM alerts")
-    st.metric("Total Alerts", c.fetchone()[0])
     conn.close()
 
     if st.button("Clear Session"):
-        st.session_state.files = {}
-        st.session_state.alerts = []
+        st.session_state.session_id = secrets.token_urlsafe(24)
         st.success("Cleared!")
         st.rerun()
 
     st.markdown("---")
     st.header("Upload Files")
-    uploaded = st.file_uploader("Drop files", type=["csv", "xlsx", "xls", "txt", "pdf", "png", "jpg", "jpeg"], accept_multiple_files=True)
+    st.caption("Execute shares file excerpts with the AI provider. Web search is off while files are attached.")
+    uploaded = st.file_uploader("Drop files", type=["csv", "xlsx", "xls", "txt", "pdf", "png", "jpg", "jpeg"], accept_multiple_files=True, key=f"uploads_{sid}")
 
     file_context = ""
     all_alerts = []
     if uploaded:
         for f in uploaded:
-            data = parse_file(f)
-            st.session_state.files[f.name] = data
+            try:
+                data = parse_file(f)
+            except Exception:
+                st.error("Unable to read a file. Check its contents and format, then upload it again.")
+                st.stop()
 
             icon = "📊" if data["type"] in ["csv", "excel"] else "🖼️" if data["type"] == "image" else "📄"
-            st.markdown(f"**{icon} {f.name}** ({len(f.getvalue())} bytes)")
+            st.text(f"{icon} {f.name} ({len(f.getvalue())} bytes)")
 
             if data["type"] in ["csv", "excel"]:
                 st.text(data["text"][:150] + "...")
                 # Run alerts
-                alerts = run_alerts(f.name, data)
+                alerts = run_alerts(data)
                 if alerts:
                     st.markdown("**🚨 Alerts Found:**")
                     for alert in alerts:
                         severity_emoji = {"HIGH": "🔴", "MEDIUM": "🟡", "LOW": "🟢"}
-                        st.markdown(f"{severity_emoji.get(alert['severity'], '⚪')} **{alert['type']}** ({alert['severity']})
-{alert['message']}")
+                        st.text(f"{severity_emoji.get(alert['severity'], '⚪')} {alert['type']} ({alert['severity']})\n{alert['message']}")
                     all_alerts.extend(alerts)
                 else:
                     st.success("✅ No issues detected")
-                file_context += f"
-[FILE: {f.name}]
-{data['text'][:2000]}"
+                file_context += f"\n[FILE: {f.name}]\n{data['text'][:2000]}"
             elif data["type"] == "image":
                 st.image(data["image"], caption=f.name, use_container_width=True)
-                file_context += f"
-[IMAGE: {f.name}]
-{data['text']}
-[Image content available for analysis]"
+                file_context += f"\n[IMAGE: {f.name}]\n{data['text']}\n[Image metadata only]"
             else:
                 st.text(data["text"][:150] + "...")
-                file_context += f"
-[FILE: {f.name}]
-{data['text'][:2000]}"
+                file_context += f"\n[FILE: {f.name}]\n{data['text'][:2000]}"
 
-    # Show alert history
-    if all_alerts or st.session_state.alerts:
-        st.markdown("---")
-        st.header("Alert History")
-        for alert in get_alerts(10):
-            severity_color = {"HIGH": "red", "MEDIUM": "orange", "LOW": "green"}
-            st.markdown(f"<span style='color: {severity_color.get(alert[3], 'gray')};'>●</span> **{alert[2]}** ({alert[3]}) - {alert[4][:60]}...", unsafe_allow_html=True)
+    # Only count the current uploads. Legacy alert rows have no owner.
+    st.metric("Alerts in current files", len(all_alerts))
 
     st.markdown("---")
     st.header("History")
     for query, resp, ts in get_history(sid, 5):
-        st.caption(f"**Q:** {query[:30]}...")
+        st.text(f"Q: {query[:30]}...")
         st.text(ts[:10])
 
 st.markdown("---")
 col1, col2 = st.columns([3, 1])
 with col1:
-    directive = st.text_area("Directive:", height=100, placeholder="Ask anything... Upload files for auto-analysis")
+    directive = st.text_area("Directive:", height=100, key=f"directive_{sid}", placeholder="Ask anything... Upload files for auto-analysis")
 with col2:
     st.markdown("<br>", unsafe_allow_html=True)
     run = st.button("🚀 Execute", use_container_width=True, type="primary")
@@ -423,7 +347,7 @@ if run and directive.strip():
         st.markdown(result["answer"])
 
         ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        md = f"# Sentinel Report
+        md = f"""# Sentinel Report
 
 **Q:** {directive}
 **Intent:** {result['intent']}
@@ -439,12 +363,11 @@ if run and directive.strip():
 {result['critique']}
 
 ## Answer
-{result['answer']}"
+{result['answer']}"""
         st.download_button("📥 Download", md, file_name=f"sentinel_{ts}.md", mime="text/markdown")
 
-    except Exception as e:
+    except Exception:
         status.empty()
-        st.error(f"Failed: {e}")
-        st.code(traceback.format_exc())
+        st.error("Unable to complete the request. Try again later.")
 elif run:
     st.warning("Enter a directive first.")
